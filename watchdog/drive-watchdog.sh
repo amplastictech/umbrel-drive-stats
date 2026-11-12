@@ -3,6 +3,10 @@
 # Seagate mirror in place, stops apps before they write to the main SSD, and
 # keeps qBittorrent's Mullvad VPN settings in place after app updates.
 #
+# The Drive Stats app's "watchdog" container runs "run" at boot and every
+# minute, so this keeps working after umbrelOS resets /etc. The systemd timer
+# below is a second trigger; a lock stops the two overlapping.
+#
 #   sudo bash drive-watchdog.sh install   install/repair (also re-run after umbrelOS updates)
 #   sudo bash drive-watchdog.sh run       one check-and-fix pass (what the timer runs)
 #   bash drive-watchdog.sh status         read-only report, no sudo needed

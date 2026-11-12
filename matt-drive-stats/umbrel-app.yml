@@ -2,13 +2,14 @@ manifestVersion: 1
 id: matt-drive-stats
 category: utilities
 name: Drive Stats
-version: "1.4.0"
+version: "1.5.0"
 icon: https://cdn.jsdelivr.net/gh/amplastictech/umbrel-drive-stats@main/matt-drive-stats/icon.svg
 tagline: Usage of every drive on your Umbrel, right on the home screen
 description: >-
   Shows the name, percent used and free space of your main drive and every
   external drive, as home screen widgets and on a simple page.
-  Read-only: it never writes to any drive.
+  Also runs the drive watchdog at every boot (privileged), so bind mounts,
+  fstab lines and timers that umbrelOS resets come back without SSH.
 developer: Matt
 website: ""
 dependencies: []
@@ -107,6 +108,8 @@ widgets:
         - text: "Seagate1  48%"
           subtext: "921G free of 1.8T"
       noItemsText: "No drives found"
-releaseNotes: ""
+releaseNotes: >-
+  The drive watchdog now runs inside this app, so it survives reboots and
+  umbrelOS updates that reset /etc. No more reinstalling it over SSH.
 submitter: Matt
 submission: ""

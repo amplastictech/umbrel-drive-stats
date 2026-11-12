@@ -241,3 +241,35 @@ services:
           propagation: rslave
       # Status file written by the host drive-watchdog script (read-only here).
       - ${UMBREL_ROOT}/drive-watchdog:/watchdog:ro
+
+  # Runs the host drive-watchdog script from inside the app, because umbrelOS
+  # resets /etc (fstab, systemd timers) on reboots and updates but always
+  # starts its apps. It enters the host's namespaces (nsenter -t 1) so the
+  # script runs exactly as it does over SSH: as root, with the host's docker,
+  # mount and systemctl. The script's flock stops it overlapping the timer.
+  watchdog:
+    image: python:3.12-alpine   # same image as web: no extra download; busybox has nsenter
+    restart: on-failure
+    privileged: true
+    pid: host
+    command:
+      - sh
+      - -c
+      - |
+        S=/home/umbrel/drive-watchdog.sh
+        URL=https://raw.githubusercontent.com/amplastictech/umbrel-drive-stats/main/watchdog/drive-watchdog.sh
+        H() { nsenter -t 1 -m -u -i -n -- "$$@"; }
+        trap 'exit 0' TERM INT
+        n=0
+        while true; do
+          if ! H test -s "$$S"; then
+            echo "$$(date) host script missing, downloading it"
+            H curl -fsSL "$$URL" -o "$$S.tmp" && H mv "$$S.tmp" "$$S" && H chown 1000:1000 "$$S" && H chmod 755 "$$S"
+          fi
+          H /bin/bash "$$S" run || echo "$$(date) watchdog run exited with $$?"
+          n=$$((n + 1))
+          # Every 15s for the first 5 minutes after boot, so apps that started
+          # before their drive was bound get stopped quickly; then every minute.
+          if [ "$$n" -lt 20 ]; then t=15; else t=60; fi
+          sleep "$$t" & wait $$!
+        done
