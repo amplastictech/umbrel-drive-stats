@@ -10,10 +10,17 @@
 #   sudo bash drive-watchdog.sh install   install/repair (also re-run after umbrelOS updates)
 #   sudo bash drive-watchdog.sh run       one check-and-fix pass (what the timer runs)
 #   bash drive-watchdog.sh status         read-only report, no sudo needed
+#   sudo bash drive-watchdog.sh views     what each app actually sees at each mount
 #   bash drive-watchdog.sh login          quiet login check (prints only when broken)
 #
 # It never deletes anything. If an app wrote into a mount point while the drive
 # was missing, that data is moved aside to <folder>.local-<timestamp>, not removed.
+#
+# It also checks what each running app actually sees, not just the host: a
+# container started before its drive was bound keeps writing to the main SSD
+# even after the host mount is fixed (Nov 2026: bitcoind resynced 264G onto
+# the main SSD that way). Such a container is stopped and restarted; if it
+# still sees the wrong disk after the restart, it stays stopped until reboot.
 
 set -u
 
@@ -62,6 +69,49 @@ all_mounts_ok_for() {
   return 0
 }
 
+HELD="$HOMEDIR/.drive-watchdog-held"   # "<boot id> <container>": restart didn't fix its view, left stopped
+BOOT_ID="$(cat "${DW_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}" 2>/dev/null)"
+PROC="${DW_PROC:-/proc}"
+
+is_held() { [ -s "$HELD" ] && grep -qx "$BOOT_ID $1" "$HELD"; }
+
+# Path inside container $1 where host path $2 shows up ("" if it isn't mounted in).
+inner_path() {
+  local best="" bestlen=0 src dest
+  while IFS='|' read -r src dest; do
+    [ -n "$src" ] || continue
+    if [ "$2" = "$src" ] || [[ "$2" == "$src"/* ]]; then
+      if [ ${#src} -gt $bestlen ]; then best="$dest${2#"$src"}"; bestlen=${#src}; fi
+    fi
+  done < <($DOCKER inspect -f '{{range .Mounts}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}' "$1" 2>/dev/null)
+  printf '%s' "$best"
+}
+
+# False only when running container $1 provably sees host path $2 on a
+# different filesystem than drive folder $3 (i.e. it is writing to the main
+# SSD). Anything that can't be checked counts as fine.
+container_sees_drive() {
+  local pid inner want got
+  pid="$($DOCKER inspect -f '{{.State.Pid}}' "$1" 2>/dev/null)"
+  [ -n "$pid" ] && [ "$pid" != 0 ] || return 0
+  inner="$(inner_path "$1" "$2")"
+  [ -n "$inner" ] || return 0
+  want="$(stat -c %d "$3" 2>/dev/null)" || return 0
+  got="$(stat -c %d "$PROC/$pid/root$inner" 2>/dev/null)" || return 0
+  [ "$want" = "$got" ]
+}
+
+# True if running container $1 sees the right drive for every mount it uses.
+container_view_ok() {
+  local entry name src dst drive apps
+  for entry in "${MOUNTS[@]}"; do
+    IFS='|' read -r name src dst drive apps <<<"$entry"
+    [[ " $apps " == *" $1 "* ]] || continue
+    container_sees_drive "$1" "$dst" "$src" || return 1
+  done
+  return 0
+}
+
 # ---------- one check-and-fix pass ----------
 run_once() {
   local entry name src dst drive apps c broken=() to_stop="" owed=""
@@ -75,6 +125,18 @@ run_once() {
   for c in $(echo $to_stop | tr ' ' '\n' | sort -u); do
     if running "$c" && $DOCKER stop "$c" >/dev/null 2>&1; then
       echo "$c" >>"$PENDING"; log "stopped $c (a mount it uses is missing)"
+    fi
+  done
+
+  # 1b. Host mounts can be fine while a container still sees the old folder on
+  # the main SSD (it started before the bind). Stop those too.
+  for c in $(for entry in "${MOUNTS[@]}"; do IFS='|' read -r name src dst drive apps <<<"$entry"; echo $apps; done | tr ' ' '\n' | sort -u); do
+    running "$c" || continue
+    all_mounts_ok_for "$c" || continue   # handled by step 1
+    container_view_ok "$c" && continue
+    if $DOCKER stop "$c" >/dev/null 2>&1; then
+      echo "$c" >>"$PENDING"
+      log "stopped $c: it sees the main SSD instead of its drive (started before the bind)"
     fi
   done
 
@@ -99,15 +161,28 @@ run_once() {
     fi
   done
 
-  # 3. Restart owed containers only once ALL of their mounts are back.
+  # 3. Restart owed containers only once ALL of their mounts are back, then
+  # check what the restarted container really sees. If it still sees the main
+  # SSD, stop it again and hold it until the next boot (no stop/start loop).
   if [ -s "$PENDING" ]; then
     for c in $(sort -u "$PENDING"); do
-      if all_mounts_ok_for "$c"; then
-        $DOCKER start "$c" >/dev/null 2>&1 && log "restarted $c"
+      if is_held "$c"; then
+        owed="$owed $c"
+      elif all_mounts_ok_for "$c"; then
+        $DOCKER start "$c" >/dev/null 2>&1 || { owed="$owed $c"; continue; }
+        if container_view_ok "$c"; then
+          log "restarted $c"
+        else
+          $DOCKER stop "$c" >/dev/null 2>&1
+          echo "$BOOT_ID $c" >>"$HELD"; owed="$owed $c"
+          log "$c: ERROR still sees the main SSD after restart - left stopped; reboot the Umbrel"
+        fi
       else
         owed="$owed $c"
       fi
     done
+    # Holds from earlier boots no longer apply.
+    if [ -s "$HELD" ]; then grep "^$BOOT_ID " "$HELD" >"$HELD.tmp"; mv "$HELD.tmp" "$HELD"; [ -s "$HELD" ] || rm -f "$HELD"; fi
     if [ -n "$owed" ]; then echo $owed | tr ' ' '\n' >"$PENDING"; else rm -f "$PENDING"; fi
   fi
 
@@ -255,6 +330,12 @@ problems() { # prints one line per problem; no root needed
   [ -f "$UNITDIR/drive-watchdog.timer" ] || echo "watchdog timer missing (wiped by an update?)"
   [ -f "$UNITDIR/seagate-mirror.timer" ] || echo "nightly mirror timer missing"
   [ -s "$PENDING" ] && echo "stopped by the watchdog, waiting for a drive: $(sort -u "$PENDING" | tr '\n' ' ')"
+  if [ -s "$HELD" ]; then
+    local h
+    for h in $(grep "^$BOOT_ID " "$HELD" | cut -d' ' -f2 | sort -u); do
+      echo "$h left stopped: it still saw the main SSD after a restart - reboot the Umbrel"
+    done
+  fi
   if [ -f "$QBT_COMPOSE" ] && [ -s "$QBT_WG" ]; then
     qbt_vpn_enabled || echo "qbittorrent VPN settings missing (watchdog will re-add them)"
     qbt_running_without_vpn && echo "qbittorrent is running without its VPN (torrents are blocked until it restarts)"
@@ -271,6 +352,25 @@ status() {
   p="$(problems)"
   if [ -z "$p" ]; then echo "drive-watchdog: all OK"; else echo "drive-watchdog problems:"; echo "$p" | sed 's/^/  - /'; fi
   echo "Recent log:"; tail -n 5 "$LOG" 2>/dev/null | sed 's/^/  /' || echo "  (none)"
+}
+
+# What each running app sees at each mount, vs. the drive it should see.
+views() {
+  local entry name src dst drive apps c pid inner want got
+  for entry in "${MOUNTS[@]}"; do
+    IFS='|' read -r name src dst drive apps <<<"$entry"
+    want="$(stat -c %d "$src" 2>/dev/null)"
+    for c in $apps; do
+      if ! running "$c"; then echo "$name  $c: not running"; continue; fi
+      pid="$($DOCKER inspect -f '{{.State.Pid}}' "$c" 2>/dev/null)"
+      inner="$(inner_path "$c" "$dst")"
+      if [ -z "$inner" ]; then echo "$name  $c: can't map $dst into the container (not checked)"; continue; fi
+      got="$(stat -c %d "$PROC/$pid/root$inner" 2>/dev/null)"
+      if [ -z "$got" ] || [ -z "$want" ]; then echo "$name  $c: $inner can't be read (not checked)"
+      elif [ "$got" = "$want" ]; then echo "$name  $c: OK ($inner is on the drive)"
+      else echo "$name  $c: WRONG ($inner is on the main SSD, not the drive)"; fi
+    done
+  done
 }
 
 login_check() {
@@ -305,6 +405,9 @@ case "${1:-}" in
     [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
     run_once ;;
   status) status ;;
+  views)
+    [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
+    views ;;
   login) login_check ;;
-  *) sed -n '2,12p' "$0" ;;
+  *) sed -n '2,14p' "$0" ;;
 esac
